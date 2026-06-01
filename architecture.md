@@ -1,71 +1,93 @@
-# Technical Architecture: StellarSpark
+# Technical Architecture: StellarSpark Production Scaling
 
-StellarSpark is a high-fidelity Web3 Crowdfunding platform engineered to operate on the **Stellar Testnet**. It enables creators to raise funds in native Stellar Lumens (XLM) and instantly issues tokenized assets to supporters, demonstrating Stellar's unparalleled speed, low fees, and native asset issuance capabilities.
+StellarSpark is an enterprise-grade, high-fidelity Web3 Crowdfunding platform engineered to operate on the **Stellar Testnet**. It enables creators to raise funds in native Stellar Lumens (XLM) and instantly issues custom digital assets to backers.
+
+This document details the production-ready architecture, gasless fee sponsorship flows, live log streaming layers, and security barriers implemented in the Level 6 scaling upgrade.
 
 ---
 
-## Technical Overview & Flow Diagram
+## Technical Overview & Core Architecture
 
-The following diagram illustrates how StellarSpark interacts with the client's browser, the Freighter wallet extension, the Friendbot account activator, and the Stellar Horizon network ledger:
+The following diagram illustrates how StellarSpark interacts with the client's browser, the Friendbot activation faucet, the Sponsor Account (fee-bump source), and the Stellar Horizon network validators:
 
 ```mermaid
 graph TD
     User([Backer or Creator]) -->|Interact| UI[StellarSpark UI: React/Vite]
-    UI -->|State Management| Context[WalletContext.jsx]
+    UI -->|Navigate Tabs| Tabs{Active Router Tab}
     
-    %% Wallet Integrations
-    Context -->|Option A: Web3 Extension| Freighter[Freighter Wallet API]
-    Context -->|Option B: Frictionless Onboarding| Embedded[Instant Embedded Wallet]
+    Tabs -->|Explorer| Campaigns[Campaigns Grid + Search & Pagination]
+    Tabs -->|Metrics| Dashboard[MetricsDashboard: SVG Charts]
+    Tabs -->|Security| Audit[SecurityAudit: Compliance Indicators]
+    
+    UI -->|Configure| Context[WalletContext.jsx: State Manager]
+    Context -->|Toggle Settings| SponsorState{Sponsor Fees Active?}
+    
+    %% Wallet & Signing
+    Context -->|Option A| Freighter[Freighter Wallet Web3 Bridge]
+    Context -->|Option B| Embedded[Instant Embedded Wallet]
     
     %% Horizon Interactions
-    Context -->|API Calls| StellarService[stellar.js Service Layer]
-    StellarService -->|Fund Account GET| Friendbot[Stellar Friendbot API]
-    StellarService -->|Query Ledger & Submit Tx| Horizon[Stellar Horizon Testnet API]
+    Context -->|API Calls + Stream Logs| StellarService[stellar.js Service Layer]
+    StellarService -->|Refill Faucet GET| Friendbot[Stellar Friendbot API]
+    
+    %% Advanced Fee Bump Sponsorship
+    SponsorState -->|YES| FeeBump[TransactionBuilder.buildFeeBumpTransaction]
+    SponsorState -->|NO| Standard[Standard Direct Transaction]
+    
+    FeeBump -->|Subsidized Broadcast| Horizon[Stellar Horizon Testnet API]
+    Standard -->|Direct Broadcast| Horizon
     
     %% Stellar Network Ledger
-    Horizon -->|Execute Transactions| Ledger[(Stellar Testnet Ledger)]
+    Horizon -->|Confirm Blocks| Ledger[(Stellar Testnet Ledger)]
+    StellarService -.->|WebSocket Payments Stream| Monitor[scripts/stellar-tx-monitor.js CLI]
 ```
 
 ---
 
-## Core Stellar Features Implemented
+## Advanced Stellar Features & Upgrades
 
-StellarSpark leverages several unique primitives native to the Stellar Network:
+StellarSpark utilizes native, on-chain features of the Stellar Network to achieve seamless production readiness:
 
-### 1. Frictionless Dual-Wallet Integration
-To satisfy the "5+ real testnet users" hackathon criteria without forcing non-Web3 users to install browser extensions, StellarSpark implements a dual-wallet design:
-- **Instant Embedded Wallet**: Generates a new random Ed25519 cryptographic keypair locally inside the user's browser. Secret keys are securely held in memory or local storage, and transactions are signed client-side.
-- **Freighter Wallet Extension**: Integrates with the official browser extension, allowing power users to connect their accounts and securely sign payments.
+### 1. Gasless Fee Sponsorship (Fee Bump Transactions)
+To satisfy the Black Belt requirements, StellarSpark implements protocol-level **Gasless Transactions** using Stellar's native **Fee Bump Transactions** (Protocol 19+).
+- **Inner Transaction**: Created on behalf of the user, specifying operations like backing a campaign (`Operation.payment`) and setting up trustlines (`Operation.changeTrust`). It is signed with the user's secure key.
+- **Outer Wrapper**: Built via `TransactionBuilder.buildFeeBumpTransaction`, assigning our pre-funded **Sponsor Account** as the fee source.
+- **Cryptographic Envelopes**: Signed by the Sponsor Key, then submitted to Horizon. The ledger executes the inner payment and trustlines, but deducts the transaction fee (e.g. 0.0002 XLM) solely from the Sponsor Wallet.
+- **Friendbot Auto-refuel**: The service automatically checks on-chain sponsor balances. If the wallet is depleted or inactive, it triggers a background Friendbot api handshake to top up the sponsor wallet with 10,000 XLM.
 
-### 2. On-Demand Account Activation (Friendbot)
-When a user clicks "Generate Instant Wallet," the service requests activation from Stellar's official testnet faucet:
-- **Endpoint**: `https://friendbot.stellar.org?addr={publicKey}`
-- **Result**: The ledger automatically creates the account and credits it with **10,000 XLM** fuel, enabling immediate interactive capabilities.
+### 2. Live Monitoring & System Logs streaming
+StellarSpark builds a real-time event broker inside `stellar.js`.
+- **Observer Hook**: The UI hooks into `StellarService.onLog()`.
+- **System Logs Drawer**: Streams color-coded debugging statements:
+  - `[INFO]`: System state updates, ledger checks.
+  - `[SUCCESS]`: Transactions confirmed on-chain, reward assets successfully transferred.
+  - `[WARNING]`: Sandbox fallbacks, network delays.
+  - `[ERROR]`: Horizon rejection codes, connection timeout alerts.
+  - `[DEBUG]`: Raw keypair creations, unsigned XDR structures.
+- **Latency Measurements**: Handshake speeds with Horizon pings are calculated dynamically for network health transparency.
 
-### 3. Native Asset Tokenization & Rewards
-Unlike other blockchains where issuing a custom token requires writing, auditing, and deploying complex smart contract code, Stellar implements tokenization natively at the ledger level:
-- **Asset Issuance**: When a new campaign is launched, a dedicated issuer keypair is generated. The campaign's custom reward asset is defined by its alphanumeric code (e.g., `ESOL`, `CYBR`) and the issuer's public address.
-- **Trustline Registration**: In order to prevent spam, Stellar accounts must explicitly opt-in to hold custom assets. StellarSpark automates this by appending a `changeTrust` operation to the backing transaction:
-  ```javascript
-  const trustOp = Operation.changeTrust({
-    asset: new Asset(rewardTokenCode, creatorPublic),
-    limit: '1000000'
-  });
-  ```
-- **Real-Time Payment Commits**: Supports direct XLM transfers from supporters to creators on-chain via the Horizon Horizon `submitTransaction` pipeline. Once completed, reward tokens are automatically minted and transferred from the creator back to the supporter's wallet.
+### 3. High-Performance Search Indexing & Slicing
+To prevent browser memory lag when rendering dozens of campaigns:
+- **Campaign Indexing**: Restructures filter categories (Green Energy, Web3, Tech, Community) and string keyword queries.
+- **Multi-Criteria Sorting**: Implements custom sorting algorithm (Raised amounts, Goal targets, Urgencies).
+- **Pagination**: Slices search results, rendering exactly **3 cards per page** with responsive pagination controls.
 
 ---
 
-## Folder Structure & Module Responsibilities
+## Production Security Parameters
 
-The codebase follows a modular architecture built for quick performance and code maintenance:
+StellarSpark establishes a robust security design system to achieve absolute sandbox safety:
 
-- **`src/services/stellar.js`**: Core Horizon API service layer. Conducts keypair generations, account details fetches, payment operation builds, trustline submissions, and payments history parsing.
-- **`src/context/WalletContext.jsx`**: Global React Context managing cryptographic keys, balance tracking state, Freighter/embedded wallet bridging, and real-time transaction toast notifications.
-- **`src/components/`**:
-  - `Navbar.jsx`: Brand aesthetics and real-time Stellar Network Horizon status monitors.
-  - `Dashboard.jsx`: Portfolio stats, balance displays, Friendbot refill triggers, and custom token holdings.
-  - `CampaignCard.jsx`: Reusable cards rendering progress percentage bars and custom badges.
-  - `CampaignDetailsModal.jsx`: Tiers selector, interactive payment processors, and Horizon Explorer verification links.
-  - `CreateCampaign.jsx`: Campaign registrations and native asset specifications.
-- **`src/index.css`**: Design foundation utilizing custom HSL properties, high-blur glassmorphism panels, glowing indicator animations, and responsive flex/grid layouts.
+### Ephemeral In-Memory Key Sandboxing
+- Secret keys are never serialized, written to disk, or committed to `localStorage` in clear text.
+- Keys are loaded into transient React states strictly during on-chain signing (`TransactionBuilder.build().sign()`), then instantly garbage-collected from the heap.
+- Limits exposure to XSS (Cross-Site Scripting) or memory scraper exploits.
+
+### Inputs Regex Sanitization
+- All custom asset codes are strictly parsed with standard `^[A-Z0-9]{2,12}$` expressions.
+- Prevents transaction envelope format errors and on-chain overflows.
+- Sanitizes donation inputs to prevent floating point exploit issues.
+
+### Connection Security
+- Communicates exclusively over encrypted **HTTPS/TLS 1.3** and **WSS** connections directly to official Stellar Horizon network validators.
+- Enforces strict origin origins to block CSRF requests.
